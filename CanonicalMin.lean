@@ -114,11 +114,8 @@ def inhabit (typ : Canonical.Expr) (timeout : Nat) (count : Nat) : DfsM Canonica
     )
   catch _ => pure ()
   return { terms := ← result.get
-           attempted_resolutions := 0
-           successful_resolutions := 0
            steps := ← steps.get
-           last_level_steps := 0
-           branching := 0 }
+           time := ((← IO.monoMsNow) - time).toFloat32 / 1000 }
 
 def preprocessIntros (goal : MVarId) (reconstruct : Expr → MetaM Expr) : MetaM (MVarId × (Expr → MetaM Expr)) := do
   goal.withContext do
