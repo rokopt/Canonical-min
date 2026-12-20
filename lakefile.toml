@@ -10,7 +10,7 @@ name = "CanonicalMin"
 name = "Canonical"
 scope = "rokopt"
 git = "https://github.com/rokopt/CanonicalLean"
-rev = "2fbbf4aafda72d0cc8f14bb0a0b3d6f443a4d5b3"
+rev = "35e0e54611dfd94ab502e70cc76513d4dcac02be"
 
 [[lean_lib]]
 name = "Test"
