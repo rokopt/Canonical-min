@@ -1,4 +1,5 @@
 import Canonical
+import CanonicalMin.Checker
 import CanonicalMin.Search
 open Lean Parser Meta Elab Tactic
 
@@ -7,7 +8,7 @@ instance : MonadLiftT CanonicalM DfsM where
   monadLift m s := do m s
 
 mutual
-  partial def Canonical.Term.toTerm (t : Canonical.Term) (ctx : List (Array String) := []) : CanonicalM MVar := do
+  partial def Canonical.Expr.toTerm (t : Canonical.Expr) (ctx : List (Array String) := []) : CanonicalM MVar := do
     let names := t.lets.map (·.name) ++ t.params.map (·.name)
     t.spine.toSpine (if names.isEmpty then ctx else names :: ctx) names
 
@@ -22,16 +23,14 @@ mutual
     pure ⟨size, [], names⟩
 end
 
-partial def Canonical.Typ.toType (ty : Canonical.Typ) (ctx : List (Array String) := []) : CanonicalM TypeMVar := do
+partial def Canonical.Expr.toType (ty : Canonical.Expr) (ctx : List (Array String) := []) : CanonicalM TypeMVar := do
   let preferredNames := ty.lets.map (·.name) ++ ty.params.map (·.name)
-  let types := ty.letTypes ++ ty.paramTypes
+  let types := ty.lets.map (·.type) ++ ty.params.map (·.type)
   return {
     inputs := ← types.mapM fun x => (x.getD {
       spine := { head := "_u", args := #[], premiseRules := #[] },
-      paramTypes := #[],
-      letTypes := #[]
     }).toType (if preferredNames.isEmpty then ctx else preferredNames :: ctx),
-    output := ← ty.toTerm.toTerm ctx, preferredNames
+    output := ← ty.toTerm ctx
   }
 
 def disambiguate (str : String) (set : Std.HashSet String) : String := Id.run do
@@ -43,55 +42,64 @@ def disambiguate (str : String) (set : Std.HashSet String) : String := Id.run do
   name
 
 mutual
-  partial def MVar.toTerm (s : MVar) (ctx : List (Array String) := []) (set : Std.HashSet String := {}) : CanonicalM Canonical.Term := do
+  partial def MVar.toTerm (s : MVar) (ctx : List (Array String) := []) (set : Std.HashSet String := {}) : CanonicalM Canonical.Expr := do
     let mut set := set
     let mut disambiguated := #[]
     for name in s.preferredNames do
       let name := disambiguate name set
       set := set.insert name
       disambiguated := disambiguated.push name
-    return Canonical.Term.mk (disambiguated.map (Canonical.Var.mk ·)) #[] (← s.toSpine (if disambiguated.isEmpty then ctx else disambiguated :: ctx) set) #[]
+    return { params := (disambiguated.map ({ name :=  · })),
+             spine := (← s.toSpine (if disambiguated.isEmpty then ctx else disambiguated :: ctx) set) }
 
   partial def MVar.toSpine (s : MVar) (ctx : List (Array String)) (set : Std.HashSet String) : CanonicalM Canonical.Spine := do
     match (← get).assignments[s.id]! with
-    | none => return Canonical.Spine.mk "_" #[] #[]
+    | none => return { head :=  "_" }
     | some assn =>
       let name := (ctx[assn.debruijn]?.bind (·[assn.index]?)).getD "?"
       let args ← assn.args.mapM (·.toTerm ctx set)
-      return Canonical.Spine.mk name args #[]
+      return { head := name, args }
 end
 
 partial def MVar.toString (s : MVar) : CanonicalM String := do
   match (← get).assignments[s.id]! with
   | none => pure "_"
   | some assn =>
-    let name := (s.lctx[assn.debruijn]?.bind (·.preferredNames[assn.index]?)).getD "?"
-    let params := (s.lctx[0]?.map (·.preferredNames)).getD #[]
+    let name := (s.lctx[assn.debruijn]?.bind (·.output.preferredNames[assn.index]?)).getD "?"
+    let params := (s.lctx[0]?.map (·.output.preferredNames)).getD #[]
     let args := (← assn.args.mapM (·.toString))
     if params.isEmpty && args.isEmpty then return name
     let params := params.foldl (fun x y => s!"{x} {y}") ""
     let args := args.foldl (s!"{·} {·}") ""
     pure s!"(λ{params}. {name}{args})"
 
-def removeTypeInType (typ : Canonical.Typ) : Canonical.Typ :=
-  if let some idx := typ.lets.findIdx? (fun v => v.name == "Sort") then
-    let uType : Canonical.Typ := ⟨⟨#[], #[], ⟨"_u", #[], #[]⟩, #[]⟩, #[], #[]⟩
-    { typ with
-      lets := typ.lets.push ⟨⟨"_u"⟩, #[]⟩,
-      letTypes := (typ.letTypes.set! idx uType).push uType }
-  else typ
+def removeTypeInType (typ : Canonical.Expr) : Canonical.Expr :=
+  let uType : Canonical.Expr := { spine := { head := "_u" } }
+  let lets := typ.lets.map (fun d => if d.name == "Sort" then { name := "Sort", type := uType } else d )
+  { typ with lets := lets.push { name := "_u", type := uType }}
 
-def inhabit (typ : Canonical.Typ) (timeout : Nat) (count : Nat) : DfsM Canonical.CanonicalResult := do
-  let result : IO.Ref (Array Canonical.Term) ← IO.mkRef #[]
+def startES : CanonicalM (List Block) := do
+  let size := (← get).constraints.size
+  modify fun x => { x with
+    constraints := x.constraints.push #[]
+    assignments := x.assignments.push none
+  }
+  let mvar := { id := size, lctx := [], preferredNames := #[] }
+  let dummy := .vars 0 (some ⟨#[{ inputs := #[], output := mvar }], []⟩)
+  return [dummy]
+
+def inhabit (typ : Canonical.Expr) (timeout : Nat) (count : Nat) : DfsM Canonical.CanonicalResult := do
+  let result : IO.Ref (Array Canonical.Expr) ← IO.mkRef #[]
   let tmvar ← typ.toType
-  let typ := Typ.mk tmvar []
-  let mvar := MVar.mk (← capacity) [tmvar] tmvar.preferredNames
-  let tm := Term.mk mvar []
+  let es ← startES
+  let typ := { mvar := tmvar, es }
+  let mvar := { id := (← capacity), lctx := [tmvar], preferredNames := tmvar.output.preferredNames }
+  let tm := { mvar, es }
   extend 1
   let time ← IO.monoMsNow
   let steps ← IO.mkRef 0
 
-  process (·.push ·) (← run (do constraint (check tm typ) 0)).get!
+  process (·.push ·) (← run (check tm typ ⟨1, #[]⟩)).get!.2.2
   try
     iddfs mvar (do
       result.modify (·.push { (← mvar.toTerm) with params := #[] })
@@ -101,12 +109,9 @@ def inhabit (typ : Canonical.Typ) (timeout : Nat) (count : Nat) : DfsM Canonical
       if (← IO.checkCanceled) || timeout*1000 <= (← IO.monoMsNow) - time then IO.throwServerError ""
     )
   catch _ => pure ()
-  return { terms := ← result.get
-           attempted_resolutions := 0
-           successful_resolutions := 0
-           steps := ← steps.get
-           last_level_steps := 0
-           branching := 0 }
+  return { terms := ← result.get,
+           steps := ← steps.get,
+           time := ((← IO.monoMsNow) - time).toFloat32 / 1000.0 }
 
 def preprocessIntros (goal : MVarId) (reconstruct : Expr → MetaM Expr) : MetaM (MVarId × (Expr → MetaM Expr)) := do
   goal.withContext do
@@ -119,14 +124,20 @@ def preprocessIntros (goal : MVarId) (reconstruct : Expr → MetaM Expr) : MetaM
 elab (name := canonicalSeq) "canonical_min" timeout_syntax:(num)? config:optConfig premises_syntax:(Canonical.premises)? : tactic => unsafe do
   let config ← Canonical.canonicalConfig config
   let goal ← getMainGoal
-  let (premises, structs) ← Canonical.getPremises goal premises_syntax config
+  let consts ← if let some consts := premises_syntax then
+    match consts with
+    | `(Canonical.premises| [$args,*]) => args.getElems.raw.mapM resolveGlobalConstNoOverload
+    | _ => Elab.throwUnsupportedSyntax
+    else pure #[]
+  let (premises, structs) ← Canonical.getPremises goal consts config
 
   let (goal', reconstruct) ← Canonical.preprocess goal config structs
   let (goal', reconstruct) ← preprocessIntros goal' reconstruct
 
+  let name := ((← Lean.Elab.Term.getDeclName?).map toString).getD "proof"
   let typ ← Canonical.withArityUnfold config.monomorphize do goal'.withContext do
-    Canonical.toCanonical (← goal'.getType) premises (structs.push ``Canonical.Pi) config
-  let typ := removeTypeInType typ
+    Canonical.toCanonical name (← goal'.getType) premises (structs.push ``Canonical.Pi) config
+  let typ := removeTypeInType typ.type.get!
 
   if config.debug then
     Elab.admitGoal goal
@@ -134,7 +145,7 @@ elab (name := canonicalSeq) "canonical_min" timeout_syntax:(num)? config:optConf
     return
 
   let timeout := if let some timeout := timeout_syntax then timeout.getNat else 5
-  let (result, _) ← inhabit typ timeout config.count.toNat {}
+  let (result, _) ← inhabit typ timeout config.count {}
 
   let proofs ← Canonical.postprocess result goal' config reconstruct
   Canonical.present proofs goal premises_syntax timeout_syntax

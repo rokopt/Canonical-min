@@ -9,6 +9,7 @@ name = "CanonicalMin"
 [[require]]
 name = "Canonical"
 scope = "chasenorman"
+rev = "v4.37.0"
 
 [[lean_lib]]
 name = "Test"
